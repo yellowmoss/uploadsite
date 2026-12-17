@@ -1,8 +1,3 @@
-const JSZip = window.JSZip;
-if (!JSZip) {
-  throw new Error("JSZip did not load. Check that jszip.min.js is included before doc-uploader.js.");
-}
-
 const MAX_IMAGE_PX = 1200; // Max width or height (preserves aspect ratio)
 const MIN_IMAGE_PX = 300; // Minimum width and height
 const MAX_ASPECT_RATIO = 3.0; // Rejects e.g. >3:1 ultra-wide or <1:3 ultra-tall images
@@ -10,6 +5,16 @@ const SOFT_MAX_BYTES = 1024 * 1024; // 1 MB fallback target if a busy image is s
 const INITIAL_QUALITY = 0.85;
 const MIN_QUALITY = 0.45;
 const MIN_WORD_COUNT = 5;
+
+function getJSZip() {
+  const zipLib = typeof globalThis !== "undefined" ? globalThis.JSZip : undefined;
+  if (!zipLib) {
+    throw new Error(
+      "JSZip is not loaded. Include jszip.min.js in your HTML before doc-uploader.js."
+    );
+  }
+  return zipLib;
+}
 
 function showError(errorEl, messages) {
   const list = Array.isArray(messages) ? messages : [messages];
@@ -32,15 +37,6 @@ function escapeHtml(str) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-}
-
-function blobToDataUrl(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error("Could not convert image blob to data URL."));
-    reader.readAsDataURL(blob);
-  });
 }
 
 function getImageDimensions(blob) {
@@ -74,8 +70,8 @@ function replaceExtension(filename, newExt) {
 }
 
 /**
- * Draws the image onto a canvas capped at 1200x1200 (preserving aspect ratio)
- * and chooses whichever of JPEG or WebP yields the smaller file size.
+ * Resizes an image proportionally to at most 1200x1200 px and chooses
+ * whichever of JPEG or WebP produces the smaller file size.
  */
 async function optimizeImageBlob(blob, originalName) {
   const bitmap = await createImageBitmap(blob);
@@ -159,19 +155,19 @@ function validateOdtXml(xmlString) {
   }
 
   const allowedLocalNames = new Set([
-    "h",              // heading
-    "p",              // paragraph
-    "list",           // ordered / unordered list
+    "h",
+    "p",
+    "list",
     "list-item",
     "list-header",
-    "frame",          // container holding image
-    "image",          // image
-    "span",           // inline text run inside p/h
-    "s",              // space tag
+    "frame",
+    "image",
+    "span",
+    "s",
     "tab",
     "line-break",
-    "sequence-decls", // standard ODF sequence declarations block
-    "sequence-decl",  // individual sequence declaration (Illustration, Table, etc.)
+    "sequence-decls",
+    "sequence-decl",
   ]);
 
   const disallowedLocalNames = new Set([
@@ -261,149 +257,8 @@ function validateDocxXml(xmlString) {
   return { valid: errors.length === 0, errors, wordCount };
 }
 
-/**
- * Converts ODT content.xml + optimized image blobs into HTML with inline data-URL images
- * and a "Here is your document:" header message at the top.
- */
-export async function convertOdtToHtml(xmlString, processedImages = []) {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xmlString, "application/xml");
-  const body = doc.getElementsByTagName("office:text")[0];
-
-  if (!body) {
-    throw new Error("Could not find <office:text> in ODT XML.");
-  }
-
-  // Build lookup maps by original archive name ("Pictures/foo.jpg") and short name ("foo.jpg")
-  const imageDataUrlMap = new Map();
-  for (const img of processedImages) {
-    const dataUrl = await blobToDataUrl(img.blob);
-    const entry = {
-      src: dataUrl,
-      alt: img.name,
-      width: img.width,
-      height: img.height,
-    };
-    if (img.archiveName) {
-      imageDataUrlMap.set(img.archiveName, entry);
-      const shortFromArchive = img.archiveName.split("/").pop();
-      if (shortFromArchive) imageDataUrlMap.set(shortFromArchive, entry);
-    }
-    if (img.name) {
-      imageDataUrlMap.set(img.name, entry);
-    }
-  }
-
-  function renderInlineNodes(parentNode) {
-    let html = "";
-
-    for (const node of parentNode.childNodes) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        html += escapeHtml(node.nodeValue || "");
-        continue;
-      }
-
-      if (node.nodeType !== Node.ELEMENT_NODE) continue;
-
-      const local = node.localName;
-
-      if (local === "span") {
-        html += renderInlineNodes(node);
-      } else if (local === "s") {
-        const count = Number(node.getAttribute("text:c") || "1");
-        html += "&nbsp;".repeat(Math.max(1, count));
-      } else if (local === "tab") {
-        html += "&emsp;";
-      } else if (local === "line-break") {
-        html += "<br>";
-      } else if (local === "frame") {
-        const imgEl = node.getElementsByTagName("draw:image")[0] || node.getElementsByTagName("image")[0];
-        if (imgEl) {
-          const href = imgEl.getAttribute("xlink:href") || "";
-          const shortName = href.split("/").pop();
-          const matched = imageDataUrlMap.get(href) || imageDataUrlMap.get(shortName);
-
-          if (matched) {
-            html += `<img src="${matched.src}" alt="${escapeHtml(matched.alt)}" width="${matched.width}" height="${matched.height}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
-          }
-        }
-      } else if (local === "image") {
-        const href = node.getAttribute("xlink:href") || "";
-        const shortName = href.split("/").pop();
-        const matched = imageDataUrlMap.get(href) || imageDataUrlMap.get(shortName);
-        if (matched) {
-          html += `<img src="${matched.src}" alt="${escapeHtml(matched.alt)}" width="${matched.width}" height="${matched.height}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
-        }
-      } else {
-        // Fallback for any nested inline text nodes
-        html += renderInlineNodes(node);
-      }
-    }
-
-    return html;
-  }
-
-  function renderList(listEl) {
-    const tag = listEl.getAttribute("text:continue-numbering") === "true" ||
-      listEl.getAttribute("xml:id")?.toLowerCase().includes("ordered")
-      ? "ol"
-      : "ul";
-
-    let itemsHtml = "";
-    for (const child of listEl.childNodes) {
-      if (child.nodeType !== Node.ELEMENT_NODE) continue;
-      if (child.localName === "list-item" || child.localName === "list-header") {
-        let itemInner = "";
-        for (const grandChild of child.childNodes) {
-          if (grandChild.nodeType !== Node.ELEMENT_NODE) continue;
-          if (grandChild.localName === "list") {
-            itemInner += renderList(grandChild);
-          } else if (grandChild.localName === "p" || grandChild.localName === "h") {
-            itemInner += renderInlineNodes(grandChild);
-          } else {
-            itemInner += renderInlineNodes(grandChild);
-          }
-        }
-        itemsHtml += `<li>${itemInner}</li>`;
-      }
-    }
-
-    return `<${tag}>${itemsHtml}</${tag}>`;
-  }
-
-  const bodyParts = [];
-
-  for (const child of body.childNodes) {
-    if (child.nodeType !== Node.ELEMENT_NODE) continue;
-    const local = child.localName;
-
-    if (local === "sequence-decls") {
-      continue;
-    }
-
-    if (local === "h") {
-      const level = Math.min(6, Math.max(1, Number(child.getAttribute("text:outline-level") || "1")));
-      const inner = renderInlineNodes(child).trim();
-      if (inner) {
-        bodyParts.push(`<h${level}>${inner}</h${level}>`);
-      }
-    } else if (local === "p") {
-      const inner = renderInlineNodes(child).trim();
-      if (inner) {
-        bodyParts.push(`<p>${inner}</p>`);
-      }
-    } else if (local === "list") {
-      bodyParts.push(renderList(child));
-    }
-  }
-
-  return [
-    `<p><strong>Here is your document:</strong></p>`,
-    ...bodyParts,
-  ].join("\n");
-}
-
 export async function unpackAndValidateDocument(file) {
+  const JSZip = getJSZip();
   const lowerName = file.name.toLowerCase();
   const isOdt = lowerName.endsWith(".odt");
   const isDocx = lowerName.endsWith(".docx");
@@ -479,7 +334,6 @@ export async function unpackAndValidateDocument(file) {
   }
 
   const xmlBlob = new Blob([xmlString], { type: "application/xml" });
-  const html = isOdt ? await convertOdtToHtml(xmlString, processedImages) : null;
 
   return {
     ok: true,
@@ -491,11 +345,13 @@ export async function unpackAndValidateDocument(file) {
         blob: xmlBlob,
       },
       images: processedImages,
-      html,
     },
   };
 }
 
+/**
+ * Sends extracted XML and images to the Worker and returns the HTML response string.
+ */
 export async function sendExtractedFiles(payload, uploadUrl) {
   const formData = new FormData();
   formData.append("format", payload.format);
@@ -511,45 +367,53 @@ export async function sendExtractedFiles(payload, uploadUrl) {
     body: formData,
   });
 
+  const htmlText = await response.text();
   if (!response.ok) {
-    const bodyText = await response.text().catch(() => "");
-    throw new Error(`Upload failed (${response.status}): ${bodyText || response.statusText}`);
+    throw new Error(`Server returned ${response.status}: ${htmlText || response.statusText}`);
   }
 
-  return response.json().catch(() => ({ ok: true }));
+  return htmlText;
 }
 
-export function initDocumentUploader({ inputEl, errorEl, statusEl, previewEl, uploadUrl }) {
+/**
+ * Wires up file input, error box, status text, and target HTML output container.
+ */
+export function initDocumentUploader({ inputEl, errorEl, statusEl, outputEl, uploadUrl }) {
   inputEl.addEventListener("change", async (event) => {
     const file = event.target.files?.[0];
     clearError(errorEl);
-    statusEl.textContent = "";
-    if (previewEl) previewEl.innerHTML = "";
+    if (statusEl) statusEl.textContent = "";
+    if (outputEl) outputEl.innerHTML = "";
 
     if (!file) return;
 
-    statusEl.textContent = "Validating and resizing images...";
+    if (statusEl) statusEl.textContent = "Validating and resizing images...";
 
     try {
       const result = await unpackAndValidateDocument(file);
 
       if (!result.ok) {
-        statusEl.textContent = "";
+        if (statusEl) statusEl.textContent = "";
         showError(errorEl, result.errors);
         inputEl.value = "";
         return;
       }
 
-      if (previewEl && result.payload.html) {
-        previewEl.innerHTML = result.payload.html;
+      if (statusEl) {
+        statusEl.textContent = `Uploading ${result.payload.images.length} image(s) and XML to Worker...`;
       }
 
-      statusEl.textContent = `Uploading ${result.payload.images.length} optimized image(s) and XML...`;
-      await sendExtractedFiles(result.payload, uploadUrl);
-      statusEl.textContent = "Document extracted, optimized, and uploaded successfully.";
+      const htmlFragment = await sendExtractedFiles(result.payload, uploadUrl);
+
+      if (outputEl) {
+        outputEl.innerHTML = htmlFragment;
+      }
+      if (statusEl) {
+        statusEl.textContent = "Done.";
+      }
       inputEl.value = "";
     } catch (err) {
-      statusEl.textContent = "";
+      if (statusEl) statusEl.textContent = "";
       showError(errorEl, err.message || "Unexpected error while processing file.");
       inputEl.value = "";
     }
