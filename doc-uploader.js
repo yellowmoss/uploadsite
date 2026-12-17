@@ -1,4 +1,7 @@
-import JSZip from "https://esm.sh/jszip@3.10.1";
+const JSZip = window.JSZip;
+if (!JSZip) {
+  throw new Error("JSZip did not load. Check that jszip.min.js is included before doc-uploader.js.");
+}
 
 const MAX_IMAGE_PX = 1200; // Max width or height (preserves aspect ratio)
 const MIN_IMAGE_PX = 300; // Minimum width and height
