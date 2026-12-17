@@ -31,6 +31,15 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Could not convert image blob to data URL."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function getImageDimensions(blob) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(blob);
@@ -97,11 +106,9 @@ async function optimizeImageBlob(blob, originalName) {
     throw new Error(`Could not encode resized image for "${originalName}".`);
   }
 
-  // Pick whichever format produced the smaller byte size
   candidates.sort((a, b) => a.blob.size - b.blob.size);
   let winner = candidates[0];
 
-  // Gentle quality step-down fallback only if the best format still exceeds 1 MB
   let quality = INITIAL_QUALITY;
   while (winner.blob.size > SOFT_MAX_BYTES && quality > MIN_QUALITY) {
     quality = Number((quality - 0.1).toFixed(2));
@@ -129,18 +136,6 @@ function countWords(text) {
   return trimmed.split(/\s+/).length;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 function validateOdtXml(xmlString) {
   const errors = [];
   const parser = new DOMParser();
@@ -160,7 +155,6 @@ function validateOdtXml(xmlString) {
     errors.push(`Document must contain at least ${MIN_WORD_COUNT} words (found ${wordCount}).`);
   }
 
-  // Allowed structural & boilerplate declaration elements inside ODT document body
   const allowedLocalNames = new Set([
     "h",              // heading
     "p",              // paragraph
@@ -177,7 +171,6 @@ function validateOdtXml(xmlString) {
     "sequence-decl",  // individual sequence declaration (Illustration, Table, etc.)
   ]);
 
-  // Explicitly disallowed rich-text/block constructs
   const disallowedLocalNames = new Set([
     "table",
     "table-row",
@@ -192,28 +185,6 @@ function validateOdtXml(xmlString) {
     "bibliography",
     "toc",
   ]);
-
-  const allElements = body.getElementsByTagName("*");
-  for (const el of allElements) {
-    const local = el.localName;
-    if (disallowedLocalNames.has(local)) {
-      errors.push(`Disallowed formatting element found in content.xml: <${el.tagName}>.`);
-    } else if (el.namespaceURI && el.namespaceURI.includes("text") && !allowedLocalNames.has(local)) {
-      errors.push(`Unsupported text formatting element found: <${el.tagName}>.`);
-    } else if (el.namespaceURI && el.namespaceURI.includes("draw") && !allowedLocalNames.has(local)) {
-      errors.push(`Unsupported drawing/graphic element found: <${el.tagName}>.`);
-    }
-  }
-
-  return { valid: errors.length === 0, errors, wordCount };
-}
-
-
-
-
-
-
-
 
   const allElements = body.getElementsByTagName("*");
   for (const el of allElements) {
@@ -287,6 +258,148 @@ function validateDocxXml(xmlString) {
   return { valid: errors.length === 0, errors, wordCount };
 }
 
+/**
+ * Converts ODT content.xml + optimized image blobs into HTML with inline data-URL images
+ * and a "Here is your document:" header message at the top.
+ */
+export async function convertOdtToHtml(xmlString, processedImages = []) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlString, "application/xml");
+  const body = doc.getElementsByTagName("office:text")[0];
+
+  if (!body) {
+    throw new Error("Could not find <office:text> in ODT XML.");
+  }
+
+  // Build lookup maps by original archive name ("Pictures/foo.jpg") and short name ("foo.jpg")
+  const imageDataUrlMap = new Map();
+  for (const img of processedImages) {
+    const dataUrl = await blobToDataUrl(img.blob);
+    const entry = {
+      src: dataUrl,
+      alt: img.name,
+      width: img.width,
+      height: img.height,
+    };
+    if (img.archiveName) {
+      imageDataUrlMap.set(img.archiveName, entry);
+      const shortFromArchive = img.archiveName.split("/").pop();
+      if (shortFromArchive) imageDataUrlMap.set(shortFromArchive, entry);
+    }
+    if (img.name) {
+      imageDataUrlMap.set(img.name, entry);
+    }
+  }
+
+  function renderInlineNodes(parentNode) {
+    let html = "";
+
+    for (const node of parentNode.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        html += escapeHtml(node.nodeValue || "");
+        continue;
+      }
+
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+
+      const local = node.localName;
+
+      if (local === "span") {
+        html += renderInlineNodes(node);
+      } else if (local === "s") {
+        const count = Number(node.getAttribute("text:c") || "1");
+        html += "&nbsp;".repeat(Math.max(1, count));
+      } else if (local === "tab") {
+        html += "&emsp;";
+      } else if (local === "line-break") {
+        html += "<br>";
+      } else if (local === "frame") {
+        const imgEl = node.getElementsByTagName("draw:image")[0] || node.getElementsByTagName("image")[0];
+        if (imgEl) {
+          const href = imgEl.getAttribute("xlink:href") || "";
+          const shortName = href.split("/").pop();
+          const matched = imageDataUrlMap.get(href) || imageDataUrlMap.get(shortName);
+
+          if (matched) {
+            html += `<img src="${matched.src}" alt="${escapeHtml(matched.alt)}" width="${matched.width}" height="${matched.height}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
+          }
+        }
+      } else if (local === "image") {
+        const href = node.getAttribute("xlink:href") || "";
+        const shortName = href.split("/").pop();
+        const matched = imageDataUrlMap.get(href) || imageDataUrlMap.get(shortName);
+        if (matched) {
+          html += `<img src="${matched.src}" alt="${escapeHtml(matched.alt)}" width="${matched.width}" height="${matched.height}" style="max-width:100%;height:auto;display:block;margin:0.75rem 0;">`;
+        }
+      } else {
+        // Fallback for any nested inline text nodes
+        html += renderInlineNodes(node);
+      }
+    }
+
+    return html;
+  }
+
+  function renderList(listEl) {
+    const tag = listEl.getAttribute("text:continue-numbering") === "true" ||
+      listEl.getAttribute("xml:id")?.toLowerCase().includes("ordered")
+      ? "ol"
+      : "ul";
+
+    let itemsHtml = "";
+    for (const child of listEl.childNodes) {
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      if (child.localName === "list-item" || child.localName === "list-header") {
+        let itemInner = "";
+        for (const grandChild of child.childNodes) {
+          if (grandChild.nodeType !== Node.ELEMENT_NODE) continue;
+          if (grandChild.localName === "list") {
+            itemInner += renderList(grandChild);
+          } else if (grandChild.localName === "p" || grandChild.localName === "h") {
+            itemInner += renderInlineNodes(grandChild);
+          } else {
+            itemInner += renderInlineNodes(grandChild);
+          }
+        }
+        itemsHtml += `<li>${itemInner}</li>`;
+      }
+    }
+
+    return `<${tag}>${itemsHtml}</${tag}>`;
+  }
+
+  const bodyParts = [];
+
+  for (const child of body.childNodes) {
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const local = child.localName;
+
+    if (local === "sequence-decls") {
+      continue;
+    }
+
+    if (local === "h") {
+      const level = Math.min(6, Math.max(1, Number(child.getAttribute("text:outline-level") || "1")));
+      const inner = renderInlineNodes(child).trim();
+      if (inner) {
+        bodyParts.push(`<h${level}>${inner}</h${level}>`);
+      }
+    } else if (local === "p") {
+      const inner = renderInlineNodes(child).trim();
+      if (inner) {
+        bodyParts.push(`<p>${inner}</p>`);
+      }
+    } else if (local === "list") {
+      bodyParts.push(renderList(child));
+    }
+  }
+
+  return [
+    `<p><strong>Here is your document:</strong></p>`,
+    ...bodyParts,
+  ].join("\n");
+}
+
 export async function unpackAndValidateDocument(file) {
   const lowerName = file.name.toLowerCase();
   const isOdt = lowerName.endsWith(".odt");
@@ -349,7 +462,10 @@ export async function unpackAndValidateDocument(file) {
       }
 
       const optimized = await optimizeImageBlob(rawBlob, shortName);
-      processedImages.push(optimized);
+      processedImages.push({
+        ...optimized,
+        archiveName: entry.name,
+      });
     } catch (err) {
       errors.push(`Image "${shortName}" could not be processed: ${err.message}`);
     }
@@ -360,6 +476,7 @@ export async function unpackAndValidateDocument(file) {
   }
 
   const xmlBlob = new Blob([xmlString], { type: "application/xml" });
+  const html = isOdt ? await convertOdtToHtml(xmlString, processedImages) : null;
 
   return {
     ok: true,
@@ -371,6 +488,7 @@ export async function unpackAndValidateDocument(file) {
         blob: xmlBlob,
       },
       images: processedImages,
+      html,
     },
   };
 }
@@ -398,11 +516,12 @@ export async function sendExtractedFiles(payload, uploadUrl) {
   return response.json().catch(() => ({ ok: true }));
 }
 
-export function initDocumentUploader({ inputEl, errorEl, statusEl, uploadUrl }) {
+export function initDocumentUploader({ inputEl, errorEl, statusEl, previewEl, uploadUrl }) {
   inputEl.addEventListener("change", async (event) => {
     const file = event.target.files?.[0];
     clearError(errorEl);
     statusEl.textContent = "";
+    if (previewEl) previewEl.innerHTML = "";
 
     if (!file) return;
 
@@ -416,6 +535,10 @@ export function initDocumentUploader({ inputEl, errorEl, statusEl, uploadUrl }) 
         showError(errorEl, result.errors);
         inputEl.value = "";
         return;
+      }
+
+      if (previewEl && result.payload.html) {
+        previewEl.innerHTML = result.payload.html;
       }
 
       statusEl.textContent = `Uploading ${result.payload.images.length} optimized image(s) and XML...`;
