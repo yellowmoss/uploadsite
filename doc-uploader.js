@@ -129,6 +129,18 @@ function countWords(text) {
   return trimmed.split(/\s+/).length;
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
 function validateOdtXml(xmlString) {
   const errors = [];
   const parser = new DOMParser();
@@ -148,20 +160,24 @@ function validateOdtXml(xmlString) {
     errors.push(`Document must contain at least ${MIN_WORD_COUNT} words (found ${wordCount}).`);
   }
 
+  // Allowed structural & boilerplate declaration elements inside ODT document body
   const allowedLocalNames = new Set([
-    "h",
-    "p",
-    "list",
+    "h",              // heading
+    "p",              // paragraph
+    "list",           // ordered / unordered list
     "list-item",
     "list-header",
-    "frame",
-    "image",
-    "span",
-    "s",
+    "frame",          // container holding image
+    "image",          // image
+    "span",           // inline text run inside p/h
+    "s",              // space tag
     "tab",
     "line-break",
+    "sequence-decls", // standard ODF sequence declarations block
+    "sequence-decl",  // individual sequence declaration (Illustration, Table, etc.)
   ]);
 
+  // Explicitly disallowed rich-text/block constructs
   const disallowedLocalNames = new Set([
     "table",
     "table-row",
@@ -176,6 +192,28 @@ function validateOdtXml(xmlString) {
     "bibliography",
     "toc",
   ]);
+
+  const allElements = body.getElementsByTagName("*");
+  for (const el of allElements) {
+    const local = el.localName;
+    if (disallowedLocalNames.has(local)) {
+      errors.push(`Disallowed formatting element found in content.xml: <${el.tagName}>.`);
+    } else if (el.namespaceURI && el.namespaceURI.includes("text") && !allowedLocalNames.has(local)) {
+      errors.push(`Unsupported text formatting element found: <${el.tagName}>.`);
+    } else if (el.namespaceURI && el.namespaceURI.includes("draw") && !allowedLocalNames.has(local)) {
+      errors.push(`Unsupported drawing/graphic element found: <${el.tagName}>.`);
+    }
+  }
+
+  return { valid: errors.length === 0, errors, wordCount };
+}
+
+
+
+
+
+
+
 
   const allElements = body.getElementsByTagName("*");
   for (const el of allElements) {
