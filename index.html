@@ -1,0 +1,14 @@
+<input type="file" id="doc-input" accept=".odt,.docx" />
+<div id="doc-error" role="alert" hidden></div>
+<div id="doc-status"></div>
+
+<script type="module">
+  import { initDocumentUploader } from "./doc-uploader.js";
+
+  initDocumentUploader({
+    inputEl: document.getElementById("doc-input"),
+    errorEl: document.getElementById("doc-error"),
+    statusEl: document.getElementById("doc-status"),
+    uploadUrl: "https://docloader.antler.workers.dev/",
+  });
+</script>
